@@ -117,6 +117,12 @@ def load_data_file(file_path):
         # Remove rows containing NaN values
         df = df.dropna()
         
+        # Ensure chronological order (oldest -> newest) and clean positional index
+        if 'timestamps' in df.columns:
+            df = df.sort_values('timestamps').reset_index(drop=True)
+        else:
+            df = df.reset_index(drop=True)
+        
         return df, None
         
     except Exception as e:
@@ -206,23 +212,56 @@ def save_prediction_results(file_path, prediction_type, prediction_results, actu
         print(f"Failed to save prediction results: {e}")
         return None
 
-def create_prediction_chart(df, pred_df, lookback, pred_len, actual_df=None, historical_start_idx=0):
-    """Create prediction chart"""
-    # Use specified historical data start position, not always from the beginning of df
-    if historical_start_idx + lookback + pred_len <= len(df):
-        # Display lookback historical points + pred_len prediction points starting from specified position
-        historical_df = df.iloc[historical_start_idx:historical_start_idx+lookback]
-        prediction_range = range(historical_start_idx+lookback, historical_start_idx+lookback+pred_len)
-    else:
-        # If data is insufficient, adjust to maximum available range
-        available_lookback = min(lookback, len(df) - historical_start_idx)
-        available_pred_len = min(pred_len, max(0, len(df) - historical_start_idx - available_lookback))
-        historical_df = df.iloc[historical_start_idx:historical_start_idx+available_lookback]
-        prediction_range = range(historical_start_idx+available_lookback, historical_start_idx+available_lookback+available_pred_len)
-    
+def infer_time_delta(timestamps):
+    """Infer a robust positive time interval from a sequence of timestamps."""
+    if timestamps is None or len(timestamps) < 2:
+        return pd.Timedelta(hours=1)
+
+    ts = pd.to_datetime(timestamps).dropna()
+    if len(ts) < 2:
+        return pd.Timedelta(hours=1)
+
+    ts = ts.sort_values() if hasattr(ts, 'sort_values') else pd.Series(sorted(ts))
+    recent = ts.iloc[-100:] if hasattr(ts, 'iloc') else pd.Series(ts[-100:])
+    diffs = recent.diff().dropna() if hasattr(recent, 'diff') else pd.Series(recent).diff().dropna()
+    positive_diffs = diffs[diffs > pd.Timedelta(0)]
+
+    if len(positive_diffs) == 0:
+        return pd.Timedelta(hours=1)
+
+    value_counts = positive_diffs.value_counts()
+    top_diff = value_counts.index[0]
+    if value_counts.iloc[0] >= len(positive_diffs) * 0.5:
+        return top_diff
+    return positive_diffs.median()
+
+def generate_future_timestamps(last_timestamp, pred_len, time_delta):
+    """Generate pred_len consecutive future timestamps starting immediately after last_timestamp."""
+    if pred_len <= 0:
+        return pd.Series([], dtype='datetime64[ns]', name='timestamps')
+
+    if time_delta is None or time_delta <= pd.Timedelta(0):
+        time_delta = pd.Timedelta(hours=1)
+
+    future_index = pd.date_range(
+        start=last_timestamp + time_delta,
+        periods=pred_len,
+        freq=time_delta
+    )
+    return pd.Series(future_index, name='timestamps')
+
+def create_prediction_chart(df, pred_df, lookback, pred_len, actual_df=None, historical_start_idx=0, pred_timestamps=None):
+    """Create prediction chart supporting both future forecasting and historical backtesting."""
+    is_forecast = actual_df is None or len(actual_df) == 0
+
+    # Clamp historical window to valid bounds
+    historical_start_idx = max(0, min(int(historical_start_idx), max(0, len(df) - 1)))
+    historical_end_idx = min(len(df), historical_start_idx + lookback)
+    historical_df = df.iloc[historical_start_idx:historical_end_idx]
+
     # Create chart
     fig = go.Figure()
-    
+
     # Add historical data (candlestick chart)
     fig.add_trace(go.Candlestick(
         x=historical_df['timestamps'] if 'timestamps' in historical_df.columns else historical_df.index,
@@ -230,93 +269,96 @@ def create_prediction_chart(df, pred_df, lookback, pred_len, actual_df=None, his
         high=historical_df['high'],
         low=historical_df['low'],
         close=historical_df['close'],
-        name='Historical Data (400 data points)',
+        name=f'Historical Data ({len(historical_df)} candles)',
         increasing_line_color='#26A69A',
         decreasing_line_color='#EF5350'
     ))
-    
+
+    resolved_pred_timestamps = None
+    actual_timestamps = None
+
     # Add prediction data (candlestick chart)
     if pred_df is not None and len(pred_df) > 0:
-        # Calculate prediction data timestamps - ensure continuity with historical data
-        if 'timestamps' in df.columns and len(historical_df) > 0:
-            # Start from the last timestamp of historical data, create prediction timestamps with the same time interval
+        if pred_timestamps is not None and len(pred_timestamps) == len(pred_df):
+            resolved_pred_timestamps = list(pred_timestamps)
+        elif 'timestamps' in df.columns and len(historical_df) > 0:
             last_timestamp = historical_df['timestamps'].iloc[-1]
-            time_diff = df['timestamps'].iloc[1] - df['timestamps'].iloc[0] if len(df) > 1 else pd.Timedelta(hours=1)
-            
-            pred_timestamps = pd.date_range(
-                start=last_timestamp + time_diff,
-                periods=len(pred_df),
-                freq=time_diff
-            )
+            time_delta = infer_time_delta(historical_df['timestamps'] if len(historical_df) > 1 else df['timestamps'])
+            resolved_pred_timestamps = list(generate_future_timestamps(last_timestamp, len(pred_df), time_delta))
         else:
-            # If no timestamps, use index
-            pred_timestamps = range(len(historical_df), len(historical_df) + len(pred_df))
-        
+            start_pos = historical_end_idx if is_forecast else len(historical_df)
+            resolved_pred_timestamps = list(range(start_pos, start_pos + len(pred_df)))
+
         fig.add_trace(go.Candlestick(
-            x=pred_timestamps,
+            x=resolved_pred_timestamps,
             open=pred_df['open'],
             high=pred_df['high'],
             low=pred_df['low'],
             close=pred_df['close'],
-            name='Prediction Data (120 data points)',
-            increasing_line_color='#66BB6A',
-            decreasing_line_color='#FF7043'
+            name=f'Predicted Future ({len(pred_df)} candles)' if is_forecast else f'Predicted Data ({len(pred_df)} candles)',
+            increasing_line_color='#42A5F5' if is_forecast else '#66BB6A',
+            decreasing_line_color='#FFA726' if is_forecast else '#FF7043'
         ))
-    
-    # Add actual data for comparison (if exists)
-    if actual_df is not None and len(actual_df) > 0:
-        # Actual data should be in the same time period as prediction data
-        if 'timestamps' in df.columns:
-            # Actual data should use the same timestamps as prediction data to ensure time alignment
-            if 'pred_timestamps' in locals():
-                actual_timestamps = pred_timestamps
-            else:
-                # If no prediction timestamps, calculate from the last timestamp of historical data
-                if len(historical_df) > 0:
-                    last_timestamp = historical_df['timestamps'].iloc[-1]
-                    time_diff = df['timestamps'].iloc[1] - df['timestamps'].iloc[0] if len(df) > 1 else pd.Timedelta(hours=1)
-                    actual_timestamps = pd.date_range(
-                        start=last_timestamp + time_diff,
-                        periods=len(actual_df),
-                        freq=time_diff
-                    )
-                else:
-                    actual_timestamps = range(len(historical_df), len(historical_df) + len(actual_df))
+
+        if is_forecast and len(historical_df) > 0 and 'timestamps' in historical_df.columns:
+            last_hist_ts = historical_df['timestamps'].iloc[-1]
+            fig.add_vline(
+                x=last_hist_ts.isoformat() if hasattr(last_hist_ts, 'isoformat') else last_hist_ts,
+                line_width=1.5,
+                line_dash='dash',
+                line_color='#5C6BC0'
+            )
+
+    # Add actual data for comparison (only when comparison data exists)
+    if not is_forecast:
+        if 'timestamps' in actual_df.columns and len(actual_df) > 0:
+            actual_timestamps = list(actual_df['timestamps'])
+        elif resolved_pred_timestamps is not None and len(resolved_pred_timestamps) == len(actual_df):
+            actual_timestamps = resolved_pred_timestamps
+        elif 'timestamps' in df.columns and len(historical_df) > 0:
+            last_timestamp = historical_df['timestamps'].iloc[-1]
+            time_delta = infer_time_delta(historical_df['timestamps'] if len(historical_df) > 1 else df['timestamps'])
+            actual_timestamps = list(generate_future_timestamps(last_timestamp, len(actual_df), time_delta))
         else:
-            actual_timestamps = range(len(historical_df), len(historical_df) + len(actual_df))
-        
+            actual_timestamps = list(range(len(historical_df), len(historical_df) + len(actual_df)))
+
         fig.add_trace(go.Candlestick(
             x=actual_timestamps,
             open=actual_df['open'],
             high=actual_df['high'],
             low=actual_df['low'],
             close=actual_df['close'],
-            name='Actual Data (120 data points)',
+            name=f'Actual Data ({len(actual_df)} candles)',
             increasing_line_color='#FF9800',
             decreasing_line_color='#F44336'
         ))
-    
+
     # Update layout
+    pred_count = len(pred_df) if pred_df is not None else 0
+    if is_forecast:
+        title = f'Kronos Future Forecast - Latest {len(historical_df)} Historical Candles + Next {pred_count} Predicted Candles'
+    else:
+        title = f'Kronos Backtest Results - {len(historical_df)} Historical Candles + {pred_count} Predicted vs {len(actual_df)} Actual Candles'
+
     fig.update_layout(
-        title='Kronos Financial Prediction Results - 400 Historical Points + 120 Prediction Points vs 120 Actual Points',
+        title=title,
         xaxis_title='Time',
         yaxis_title='Price',
         template='plotly_white',
         height=600,
         showlegend=True
     )
-    
+
     # Ensure x-axis time continuity
     if 'timestamps' in historical_df.columns:
-        # Get all timestamps and sort them
         all_timestamps = []
         if len(historical_df) > 0:
             all_timestamps.extend(historical_df['timestamps'])
-        if 'pred_timestamps' in locals():
-            all_timestamps.extend(pred_timestamps)
-        if 'actual_timestamps' in locals():
+        if resolved_pred_timestamps is not None:
+            all_timestamps.extend(resolved_pred_timestamps)
+        if actual_timestamps is not None:
             all_timestamps.extend(actual_timestamps)
-        
+
         if all_timestamps:
             all_timestamps = sorted(all_timestamps)
             fig.update_xaxes(
@@ -324,7 +366,7 @@ def create_prediction_chart(df, pred_df, lookback, pred_len, actual_df=None, his
                 rangeslider_visible=False,
                 type='date'
             )
-    
+
     return json.dumps(fig, cls=plotly.utils.PlotlyJSONEncoder)
 
 @app.route('/')
@@ -423,8 +465,27 @@ def predict():
         if error:
             return jsonify({'error': error}), 400
         
+        if lookback <= 0 or pred_len <= 0:
+            return jsonify({'error': 'lookback and pred_len must be positive integers'}), 400
+        
         if len(df) < lookback:
             return jsonify({'error': f'Insufficient data length, need at least {lookback} rows'}), 400
+        
+        # Determine prediction mode: genuine future forecast vs historical backtest
+        start_date = data.get('start_date')
+        mode = data.get('mode')  # Optional: 'forecast' or 'backtest'
+        if mode == 'forecast':
+            is_forecast = True
+        elif mode == 'backtest':
+            is_forecast = False
+        else:
+            # Backward compatibility: default to future forecast when start_date is omitted or 'latest'
+            is_forecast = not start_date or str(start_date).strip().lower() == 'latest'
+        
+        actual_data = []
+        actual_df = None
+        future_timestamps = None
+        historical_start_idx = 0
         
         # Perform prediction
         if MODEL_AVAILABLE and predictor is not None:
@@ -435,14 +496,11 @@ def predict():
                 if 'volume' in df.columns:
                     required_cols.append('volume')
                 
-                # Process time period selection
-                start_date = data.get('start_date')
-                
-                if start_date:
-                    # Custom time period - fix logic: use data within selected window
-                    start_dt = pd.to_datetime(start_date)
+                if not is_forecast:
+                    if not start_date:
+                        return jsonify({'error': 'start_date is required for historical backtesting mode'}), 400
                     
-                    # Find data after start time
+                    start_dt = pd.to_datetime(start_date)
                     mask = df['timestamps'] >= start_dt
                     time_range_df = df[mask]
                     
@@ -450,25 +508,47 @@ def predict():
                     if len(time_range_df) < lookback + pred_len:
                         return jsonify({'error': f'Insufficient data from start time {start_dt.strftime("%Y-%m-%d %H:%M")}, need at least {lookback + pred_len} data points, currently only {len(time_range_df)} available'}), 400
                     
+                    historical_start_idx = df.index.get_loc(time_range_df.index[0])
+                    
                     # Use first lookback data points within selected window for prediction
-                    x_df = time_range_df.iloc[:lookback][required_cols]
-                    x_timestamp = time_range_df.iloc[:lookback]['timestamps']
+                    x_df = time_range_df.iloc[:lookback][required_cols].reset_index(drop=True)
+                    x_timestamp = time_range_df.iloc[:lookback]['timestamps'].reset_index(drop=True)
                     
-                    # Use last pred_len data points within selected window as actual values
-                    y_timestamp = time_range_df.iloc[lookback:lookback+pred_len]['timestamps']
+                    # Use next pred_len data points within selected window as actual values for backtesting
+                    actual_df = time_range_df.iloc[lookback:lookback+pred_len].copy()
+                    y_timestamp = actual_df['timestamps'].reset_index(drop=True)
+                    future_timestamps = y_timestamp
                     
-                    # Calculate actual time period length
+                    for _, row in actual_df.iterrows():
+                        actual_data.append({
+                            'timestamp': row['timestamps'].isoformat(),
+                            'open': float(row['open']),
+                            'high': float(row['high']),
+                            'low': float(row['low']),
+                            'close': float(row['close']),
+                            'volume': float(row['volume']) if 'volume' in row else 0,
+                            'amount': float(row['amount']) if 'amount' in row else 0
+                        })
+                    
                     start_timestamp = time_range_df['timestamps'].iloc[0]
                     end_timestamp = time_range_df['timestamps'].iloc[lookback+pred_len-1]
                     time_span = end_timestamp - start_timestamp
                     
-                    prediction_type = f"Kronos model prediction (within selected window: first {lookback} data points for prediction, last {pred_len} data points for comparison, time span: {time_span})"
+                    prediction_type = f"Kronos Backtest (within selected window: first {lookback} candles for input, next {pred_len} candles for comparison, time span: {time_span})"
                 else:
-                    # Use latest data
-                    x_df = df.iloc[:lookback][required_cols]
-                    x_timestamp = df.iloc[:lookback]['timestamps']
-                    y_timestamp = df.iloc[lookback:lookback+pred_len]['timestamps']
-                    prediction_type = "Kronos model prediction (latest data)"
+                    # Genuine future forecasting: use latest lookback rows and generate future timestamps
+                    historical_start_idx = len(df) - lookback
+                    x_df = df.iloc[-lookback:][required_cols].reset_index(drop=True)
+                    x_timestamp = df.iloc[-lookback:]['timestamps'].reset_index(drop=True)
+                    
+                    last_timestamp = x_timestamp.iloc[-1]
+                    time_delta = infer_time_delta(df['timestamps'])
+                    future_timestamps = generate_future_timestamps(last_timestamp, pred_len, time_delta)
+                    y_timestamp = future_timestamps
+                    
+                    actual_df = None
+                    actual_data = []
+                    prediction_type = f"Kronos Future Forecast (using latest {lookback} candles to predict next {pred_len} candles)"
                 
                 # Ensure timestamps are Series format, not DatetimeIndex, to avoid .dt attribute error in Kronos model
                 if isinstance(x_timestamp, pd.DatetimeIndex):
@@ -491,97 +571,26 @@ def predict():
         else:
             return jsonify({'error': 'Kronos model not loaded, please load model first'}), 400
         
-        # Prepare actual data for comparison (if exists)
-        actual_data = []
-        actual_df = None
-        
-        if start_date:  # Custom time period
-            # Fix logic: use data within selected window
-            # Prediction uses first 400 data points within selected window
-            # Actual data should be last 120 data points within selected window
-            start_dt = pd.to_datetime(start_date)
-            
-            # Find data starting from start_date
-            mask = df['timestamps'] >= start_dt
-            time_range_df = df[mask]
-            
-            if len(time_range_df) >= lookback + pred_len:
-                # Get last 120 data points within selected window as actual values
-                actual_df = time_range_df.iloc[lookback:lookback+pred_len]
-                
-                for i, (_, row) in enumerate(actual_df.iterrows()):
-                    actual_data.append({
-                        'timestamp': row['timestamps'].isoformat(),
-                        'open': float(row['open']),
-                        'high': float(row['high']),
-                        'low': float(row['low']),
-                        'close': float(row['close']),
-                        'volume': float(row['volume']) if 'volume' in row else 0,
-                        'amount': float(row['amount']) if 'amount' in row else 0
-                    })
-        else:  # Latest data
-            # Prediction uses first 400 data points
-            # Actual data should be 120 data points after first 400 data points
-            if len(df) >= lookback + pred_len:
-                actual_df = df.iloc[lookback:lookback+pred_len]
-                for i, (_, row) in enumerate(actual_df.iterrows()):
-                    actual_data.append({
-                        'timestamp': row['timestamps'].isoformat(),
-                        'open': float(row['open']),
-                        'high': float(row['high']),
-                        'low': float(row['low']),
-                        'close': float(row['close']),
-                        'volume': float(row['volume']) if 'volume' in row else 0,
-                        'amount': float(row['amount']) if 'amount' in row else 0
-                    })
-        
-        # Create chart - pass historical data start position
-        if start_date:
-            # Custom time period: find starting position of historical data in original df
-            start_dt = pd.to_datetime(start_date)
-            mask = df['timestamps'] >= start_dt
-            historical_start_idx = df[mask].index[0] if len(df[mask]) > 0 else 0
-        else:
-            # Latest data: start from beginning
-            historical_start_idx = 0
-        
-        chart_json = create_prediction_chart(df, pred_df, lookback, pred_len, actual_df, historical_start_idx)
-        
-        # Prepare prediction result data - fix timestamp calculation logic
-        if 'timestamps' in df.columns:
-            if start_date:
-                # Custom time period: use selected window data to calculate timestamps
-                start_dt = pd.to_datetime(start_date)
-                mask = df['timestamps'] >= start_dt
-                time_range_df = df[mask]
-                
-                if len(time_range_df) >= lookback:
-                    # Calculate prediction timestamps starting from last time point of selected window
-                    last_timestamp = time_range_df['timestamps'].iloc[lookback-1]
-                    time_diff = df['timestamps'].iloc[1] - df['timestamps'].iloc[0]
-                    future_timestamps = pd.date_range(
-                        start=last_timestamp + time_diff,
-                        periods=pred_len,
-                        freq=time_diff
-                    )
-                else:
-                    future_timestamps = []
-            else:
-                # Latest data: calculate from last time point of entire data file
-                last_timestamp = df['timestamps'].iloc[-1]
-                time_diff = df['timestamps'].iloc[1] - df['timestamps'].iloc[0]
-                future_timestamps = pd.date_range(
-                    start=last_timestamp + time_diff,
-                    periods=pred_len,
-                    freq=time_diff
-                )
-        else:
-            future_timestamps = range(len(df), len(df) + pred_len)
+        # Create chart using the exact timestamps generated for prediction
+        chart_json = create_prediction_chart(
+            df,
+            pred_df,
+            lookback,
+            pred_len,
+            actual_df=actual_df,
+            historical_start_idx=historical_start_idx,
+            pred_timestamps=future_timestamps
+        )
         
         prediction_results = []
         for i, (_, row) in enumerate(pred_df.iterrows()):
+            if future_timestamps is not None and i < len(future_timestamps):
+                ts_val = future_timestamps.iloc[i] if hasattr(future_timestamps, 'iloc') else future_timestamps[i]
+                ts_str = ts_val.isoformat() if hasattr(ts_val, 'isoformat') else str(ts_val)
+            else:
+                ts_str = f"T{i}"
             prediction_results.append({
-                'timestamp': future_timestamps[i].isoformat() if i < len(future_timestamps) else f"T{i}",
+                'timestamp': ts_str,
                 'open': float(row['open']),
                 'high': float(row['high']),
                 'low': float(row['low']),
@@ -599,25 +608,34 @@ def predict():
                 actual_data=actual_data,
                 input_data=x_df,
                 prediction_params={
+                    'mode': 'forecast' if is_forecast else 'backtest',
                     'lookback': lookback,
                     'pred_len': pred_len,
                     'temperature': temperature,
                     'top_p': top_p,
                     'sample_count': sample_count,
-                    'start_date': start_date if start_date else 'latest'
+                    'start_date': 'latest' if is_forecast else start_date
                 }
             )
         except Exception as e:
             print(f"Failed to save prediction results: {e}")
         
+        has_comparison = not is_forecast and len(actual_data) > 0
+        message = (
+            f'Future forecast completed: generated next {len(prediction_results)} candles from latest {lookback} historical candles'
+            if is_forecast
+            else f'Backtest completed: generated {len(prediction_results)} prediction points, including {len(actual_data)} actual data points for comparison'
+        )
+        
         return jsonify({
             'success': True,
+            'prediction_mode': 'forecast' if is_forecast else 'backtest',
             'prediction_type': prediction_type,
             'chart': chart_json,
             'prediction_results': prediction_results,
             'actual_data': actual_data,
-            'has_comparison': len(actual_data) > 0,
-            'message': f'Prediction completed, generated {pred_len} prediction points' + (f', including {len(actual_data)} actual data points for comparison' if len(actual_data) > 0 else '')
+            'has_comparison': has_comparison,
+            'message': message
         })
         
     except Exception as e:

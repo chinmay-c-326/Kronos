@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Kronos Financial Prediction Web UI</title>
-    <script src="https://cdn.plot.ly/plotly-latest.min.js"></script>
+    <script src="https://cdn.plot.ly/plotly-3.2.0.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/axios/dist/axios.min.js"></script>
     <style>
         * {
@@ -507,8 +507,18 @@
 
                 <hr style="margin: 20px 0; border: 1px solid #e2e8f0;">
 
-                <!-- Time Window Selector -->
-                <div class="time-window-container">
+                <!-- Prediction Mode Selection -->
+                <div class="form-group">
+                    <label for="prediction-mode">Prediction Mode:</label>
+                    <select id="prediction-mode">
+                        <option value="forecast" selected>Future Forecast (Latest Data)</option>
+                        <option value="backtest">Historical Backtest (Custom Window)</option>
+                    </select>
+                    <small id="prediction-mode-help" class="form-text">Uses the latest 400 historical candles to forecast the next 120 future candles (no actual comparison data).</small>
+                </div>
+
+                <!-- Time Window Selector (Backtest mode only) -->
+                <div class="time-window-container" id="time-window-container" style="display: none;">
                     <h3>⏰ Time Window Selection</h3>
                     <div class="time-window-info">
                         <span id="window-start">Start: --</span>
@@ -566,7 +576,7 @@
                 </div>
 
                 <button id="predict-btn" class="btn btn-success" disabled>
-                    🔮 Start Prediction
+                    🔮 Start Future Forecast
                 </button>
 
                 <!-- Loading Status -->
@@ -580,7 +590,37 @@
                 <h2>📈 Prediction Results Chart</h2>
                 <div id="chart"></div>
                 
-                <!-- Comparison Analysis -->
+                <!-- Future Forecast Results (no actual comparison) -->
+                <div id="forecast-section" class="comparison-section" style="display: none;">
+                    <h3>🔮 Future Forecast Results</h3>
+                    <div class="comparison-info">
+                        <p><strong>Prediction Type:</strong> <span id="forecast-prediction-type">-</span></p>
+                        <p><strong>Forecast Horizon:</strong> <span id="forecast-count">-</span></p>
+                        <p><strong>Forecast Time Range:</strong> <span id="forecast-time-range">-</span></p>
+                        <p><strong>Historical Comparison:</strong> Unavailable (genuine future forecast beyond dataset end)</p>
+                    </div>
+                    <div class="error-details">
+                        <h4>Forecasted Candles:</h4>
+                        <div style="max-height: 300px; overflow-y: auto;">
+                            <table class="comparison-table">
+                                <thead>
+                                    <tr>
+                                        <th>Time</th>
+                                        <th>Open</th>
+                                        <th>High</th>
+                                        <th>Low</th>
+                                        <th>Close</th>
+                                        <th>Volume</th>
+                                    </tr>
+                                </thead>
+                                <tbody id="forecast-tbody">
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Comparison Analysis (Backtest mode only) -->
                 <div id="comparison-section" class="comparison-section" style="display: none;">
                     <h3>📊 Prediction vs Actual Data Comparison</h3>
                     <div id="comparison-info" class="comparison-info">
@@ -1028,6 +1068,26 @@
             updateSliderFromInputs();
         }
 
+        // Update UI based on selected prediction mode
+        function updatePredictionModeUI() {
+            const mode = document.getElementById('prediction-mode').value;
+            const timeWindowContainer = document.getElementById('time-window-container');
+            const helpText = document.getElementById('prediction-mode-help');
+            const predictBtn = document.getElementById('predict-btn');
+            const lookback = parseInt(document.getElementById('lookback').value) || 400;
+            const predLen = parseInt(document.getElementById('pred-len').value) || 120;
+
+            if (mode === 'forecast') {
+                timeWindowContainer.style.display = 'none';
+                helpText.textContent = `Uses the latest ${lookback} historical candles to forecast the next ${predLen} future candles (no actual comparison data).`;
+                predictBtn.textContent = '🔮 Start Future Forecast';
+            } else {
+                timeWindowContainer.style.display = 'block';
+                helpText.textContent = `Select a historical window to run backtesting with ${lookback} input candles compared against the next ${predLen} actual candles.`;
+                predictBtn.textContent = '🔮 Start Backtest';
+            }
+        }
+
         // Start prediction
         async function startPrediction() {
             if (!currentDataFile) {
@@ -1046,20 +1106,7 @@
                 
                 const lookback = parseInt(document.getElementById('lookback').value);
                 const predLen = parseInt(document.getElementById('pred-len').value);
-                
-                // Get selected time range from time window slider
-                const startHandle = document.getElementById('start-handle');
-                const startPercentage = parseFloat(startHandle.style.left) / 100;
-                
-                if (!sliderData) {
-                    showStatus('error', 'Time window slider not initialized');
-                    return;
-                }
-                
-                // Calculate selected time range
-                const totalTime = sliderData.endDate.getTime() - sliderData.startDate.getTime();
-                const startTime = sliderData.startDate.getTime() + (totalTime * startPercentage);
-                const startDate = new Date(startTime);
+                const mode = document.getElementById('prediction-mode').value;
                 
                 // Get prediction quality parameters
                 const temperature = parseFloat(document.getElementById('temperature').value);
@@ -1070,11 +1117,29 @@
                     file_path: currentDataFile,
                     lookback: lookback,
                     pred_len: predLen,
-                    start_date: startDate.toISOString().slice(0, 16), // Format as YYYY-MM-DDTHH:MM
+                    mode: mode,
                     temperature: temperature,
                     top_p: topP,
                     sample_count: sampleCount
                 };
+                
+                if (mode === 'backtest') {
+                    // Get selected time range from time window slider
+                    const startHandle = document.getElementById('start-handle');
+                    const startPercentage = parseFloat(startHandle.style.left) / 100;
+                    
+                    if (!sliderData) {
+                        showStatus('error', 'Time window slider not initialized');
+                        return;
+                    }
+                    
+                    // Calculate selected time range
+                    const totalTime = sliderData.endDate.getTime() - sliderData.startDate.getTime();
+                    const startTime = sliderData.startDate.getTime() + (totalTime * startPercentage);
+                    const startDate = new Date(startTime);
+                    
+                    predictionParams.start_date = startDate.toISOString().slice(0, 16); // Format as YYYY-MM-DDTHH:MM
+                }
                 
                 console.log('🚀 Starting prediction, parameters:', predictionParams);
                 
@@ -1102,12 +1167,46 @@
             const chartData = JSON.parse(result.chart);
             Plotly.newPlot('chart', chartData.data, chartData.layout);
             
-            // Display comparison analysis (if actual data exists)
-            if (result.has_comparison) {
+            // Display comparison analysis only when genuine actual comparison data exists
+            if (result.has_comparison && result.actual_data && result.actual_data.length > 0) {
+                document.getElementById('forecast-section').style.display = 'none';
                 displayComparisonAnalysis(result);
             } else {
                 document.getElementById('comparison-section').style.display = 'none';
+                displayForecastSummary(result);
             }
+        }
+
+        // Display future forecast summary (no actual comparison)
+        function displayForecastSummary(result) {
+            document.getElementById('forecast-section').style.display = 'block';
+            document.getElementById('forecast-prediction-type').textContent = result.prediction_type || 'Kronos Future Forecast';
+
+            const preds = result.prediction_results || [];
+            document.getElementById('forecast-count').textContent = `${preds.length} future candles`;
+
+            if (preds.length > 0) {
+                const startStr = new Date(preds[0].timestamp).toLocaleString();
+                const endStr = new Date(preds[preds.length - 1].timestamp).toLocaleString();
+                document.getElementById('forecast-time-range').textContent = `${startStr} to ${endStr}`;
+            } else {
+                document.getElementById('forecast-time-range').textContent = '-';
+            }
+
+            const tbody = document.getElementById('forecast-tbody');
+            tbody.innerHTML = '';
+            preds.forEach(pred => {
+                const row = document.createElement('tr');
+                row.innerHTML = `
+                    <td>${new Date(pred.timestamp).toLocaleString()}</td>
+                    <td>${pred.open.toFixed(4)}</td>
+                    <td>${pred.high.toFixed(4)}</td>
+                    <td>${pred.low.toFixed(4)}</td>
+                    <td>${pred.close.toFixed(4)}</td>
+                    <td>${Number(pred.volume || 0).toFixed(2)}</td>
+                `;
+                tbody.appendChild(row);
+            });
         }
 
         // Display comparison analysis
@@ -1206,6 +1305,10 @@
                 document.getElementById('top-p-value').textContent = this.value;
             });
             
+            // Prediction mode selector
+            document.getElementById('prediction-mode').addEventListener('change', updatePredictionModeUI);
+            updatePredictionModeUI();
+
             // Update slider when lookback window size changes
             document.getElementById('lookback').addEventListener('input', updateSliderFromInputs);
             document.getElementById('pred-len').addEventListener('input', updateSliderFromInputs);
